@@ -8,9 +8,27 @@ using InferStrata: F32, F16, BF16, F8E4M3, Q2K, Q3K, Q4K, Q5K, Q6K, Q8_0,
 
 include(joinpath(@__DIR__, "helpers.jl"))
 
-const FIXDIR = joinpath(@__DIR__, "..", "reference", "RustingStrata", "tests", "fixtures")
+# External test data can be shared across checkouts without copying it.
+const FIXDIR = get(ENV, "RUSTINGSTRATA_FIXTURES",
+                   joinpath(@__DIR__, "..", "reference", "RustingStrata", "tests", "fixtures"))
 
 @testset "InferStrata Qwen4 port" begin
+include("workspaces.jl")
+
+@testset "Sampling order and penalties" begin
+    # Compare against a full sort, especially when ties cross the cutoff.
+    rng = MersenneTwister(42)
+    for n in (1, 17, 1024), k in (0, 1, 8, n, n + 1)
+        c = shuffle(rng, [(i, Float32(i % 5 + 1)) for i in 0:n-1])
+        ref = sort(c; by=x -> (-x[2], x[1]))
+        k > 0 && resize!(ref, min(k, n))
+        @test InferStrata.filter_candidates!(Sampler(top_k=k), c) == ref
+    end
+    for (s, expected) in ((Sampler(), 4f0), (Sampler(repeat=2, frequency=0.5), 1f0))
+        append!(s.hist, (0, 0))
+        @test InferStrata.apply_penalties!(s, Float32[4]) == [expected]
+    end
+end
 
 @testset "quantization CPU fixtures" begin
     cases = [("F32", F32), ("BF16", BF16), ("Q8_0", Q8_0), ("Q2_K", Q2K), ("Q3_K", Q3K),
@@ -157,12 +175,21 @@ if has_gpu
         stc = State(m.cfg; kv_precision=:f16)
         lg_cpu = InferStrata.prefill!(m, stc, toks)
         opts = InferStrata.parse_options(["--gpu", "--kv", "f16", "--short", "1", "--chunk", "64"])
-        gm = InferStrata.gpu_model_load(m; opts=opts, ctx=64)
-        stg = InferStrata.gpu_state_new(gm; ctx=64)
-        lg_gpu = InferStrata.gpu_prefill!(gm, stg, toks)
-        @test InferStrata.argmax(lg_cpu) == InferStrata.argmax(lg_gpu)
-        @test maximum(abs.(lg_cpu .- lg_gpu)) < 2e-3
-        Mantle.waitidle(gm.ctxgpu.dev)
+        # Force the zero-slot case even on machines with ample device memory.
+        for budget in (get(ENV, "STRATA_EXPERT_MB", nothing), "0")
+            gm = withenv("STRATA_EXPERT_MB" => budget) do
+                InferStrata.gpu_model_load(m; opts=opts, ctx=64)
+            end
+            if budget == "0"
+                @test gm.expert_stage_n == 0
+                @test isempty(gm.expert_owner_slot)
+            end
+            stg = InferStrata.gpu_state_new(gm; ctx=64)
+            lg_gpu = InferStrata.gpu_prefill!(gm, stg, toks)
+            @test InferStrata.argmax(lg_cpu) == InferStrata.argmax(lg_gpu)
+            @test maximum(abs.(lg_cpu .- lg_gpu)) < 2e-3
+            Mantle.waitidle(gm.ctxgpu.dev)
+        end
     end
 
     @testset "Vulkan GPU model matches CPU (QSA, MoE, PLE, MTP, KV q8/q4/q5/q2)" begin

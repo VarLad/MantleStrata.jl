@@ -25,6 +25,10 @@ include("model.jl")
 include("gpu_kernels.jl")
 include("gpu_q8.jl")
 include("cpu_kernels.jl")
+include("decode_workspace.jl")
+include("hybrid_workspace.jl")
+export HybridWorkspace
+export DecodeWorkspace, reserve_decode!
 include("gpu_model.jl")
 include("gpu_batch.jl")
 include("vision.jl")

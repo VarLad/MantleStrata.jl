@@ -79,8 +79,15 @@ end
     Int8(reinterpret(Int8, b))
 end
 
-@inline function gpu_dequant_block!(out, outbase::Int, ::Val{T}, src, bo::Int, scale::Float32,
-                                   iq1s, iq2xsg, iq2xxsg, iq2sg, iq3xxsg, iq3sg, ksigns, kv4nl, tqlut) where T
+# GPU kernels and common CPU formats pass a compile-time constant. The CPU
+# fallback passes an integer so an unfamiliar format never constructs a
+# runtime Val type or needs a new method specialization for every format.
+@inline block_format(::Val{T}) where T = T
+@inline block_format(t::Int) = t
+
+@inline function gpu_dequant_block!(out, outbase::Int, format::Union{Val,Int}, src, bo::Int, scale::Float32,
+                                   iq1s, iq2xsg, iq2xxsg, iq2sg, iq3xxsg, iq3sg, ksigns, kv4nl, tqlut)
+    T = block_format(format)
     @inline put(idx, v) = (out[outbase + idx + 1] = v * scale)
     at(i) = src[bo + i + 1]
     if T == 0 # F32, 32 values per thread
@@ -225,9 +232,12 @@ end
             s2, m2 = gpu_scale_min_k4(2 * j + 1, src, bo + 4)
             d1 = d * Float32(s1); m1v = mn * Float32(m1)
             d2 = d * Float32(s2); m2v = mn * Float32(m2)
-            for l in 0:31
-                put(o + l, d1 * Float32(at(q + l) & 0x0f) - m1v)
-                put(o + 32 + l, d2 * Float32(at(q + l) >> 4) - m2v)
+            # Read each packed byte once. Direct, contiguous stores let LLVM
+            # vectorize both halves without changing the order of rounding.
+            for l in 1:32
+                packed = src[bo + q + l]
+                out[outbase + o + l] = (d1 * Float32(packed & 0x0f) - m1v) * scale
+                out[outbase + o + 32 + l] = (d2 * Float32(packed >> 4) - m2v) * scale
             end
             q += 32; o += 64
         end

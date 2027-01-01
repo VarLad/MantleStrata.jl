@@ -1,5 +1,4 @@
-# Backend interface. GPU-specific functionality lives in package extensions
-# (ext/InferStrataCUDAExt.jl for CUDA); core code only calls this interface.
+# Backend implementations live in the Vulkan and CUDA package extensions.
 
 abstract type AbstractBackend end
 

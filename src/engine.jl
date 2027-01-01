@@ -461,11 +461,15 @@ function decode_reply!(eng::Engine, logits::AbstractVector{Float32}, n::Int; sam
     tok === nothing && error("tokenizer required for decoding")
     smp = sampler === nothing ? make_sampler(eng, tok) : sampler
     eos = eos_ids(tok)
-    out = Int[]
+    # Reserve once for this response. Streaming text still owns its strings.
+    reserve = clamp(n, 0, 65536)
+    sizehint!(smp.hist, length(smp.hist) + reserve)
+    out = sizehint!(Int[], reserve)
     sent = 0
     t0 = time()
     emit! = function (t::Int)
         push!(out, t)
+        on_text === nothing && return
         piece = decode(tok, out)
         if !endswith(piece, "�")
             if sent < ncodeunits(piece)
@@ -478,7 +482,7 @@ function decode_reply!(eng::Engine, logits::AbstractVector{Float32}, n::Int; sam
         end
         return
     end
-    fed_new = Int[]
+    fed_new = sizehint!(Int[], reserve)
     use_spec = eng.gm !== nothing && eng.opts.mtp > 0 && eng.gm.has_mtp &&
                eng.state isa GPUState && eng.state.mtp !== nothing
     if use_spec
@@ -526,7 +530,7 @@ function decode_reply!(eng::Engine, logits::AbstractVector{Float32}, n::Int; sam
             emit!(t)
             push!(fed_new, t)
             logits = if eng.gm === nothing
-                step!(eng.m, eng.state, t)
+                decode_token!(eng.m, eng.state, t)
             else
                 gpu_step!(eng.gm, eng.state, t; shortlist=(smp.temp <= 0.0f0))
             end
@@ -546,7 +550,7 @@ function decode_reply!(eng::Engine, logits::AbstractVector{Float32}, n::Int; sam
         on_text(full[sent+1:end])
     end
     eng.last_decode_s = time() - t0
-    return out, decode(tok, out)
+    return out, full
 end
 
 function prepare_prompt_logits!(eng::Engine, prompt_text::String; images::Vector{String}=String[])
@@ -709,7 +713,7 @@ function run_cli_bench(eng::Engine)
         t = pick!(smp, logits)
         generated += 1
         (t in eos_ids(tok)) && break
-        logits = eng.gm === nothing ? step!(eng.m, eng.state, t) : gpu_step!(eng.gm, eng.state, t)
+        logits = eng.gm === nothing ? decode_token!(eng.m, eng.state, t) : gpu_step!(eng.gm, eng.state, t)
     end
     tdec = time() - t1
     pp = length(ids) / max(tpf, 1e-9)

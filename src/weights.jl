@@ -33,7 +33,9 @@ end
 function tensor_dequant_row!(t::Tensor, row::Integer, out::AbstractVector{Float32})
     rb = row_bytes(t)
     out === nothing && return out
-    src = tensor_row_bytes_view(t, row)
+    bytes = t.raw === nothing ? t.g.files[t.file + 1] : t.raw
+    off = t.byteoff + Int(row) * rb
+    src = view(bytes, off+1:off+rb)
     dequant_row!(t.ty, src, out)
     if t.scale != 1.0f0
         @inbounds for i in eachindex(out)

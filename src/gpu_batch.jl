@@ -1013,11 +1013,12 @@ function batch_moe!(gm::GPUModel, il::Int, H_b, T::Int)
     frac = gm.opts.cpu_frac >= 0 ? gm.opts.cpu_frac : gm.expert_cpu_frac
     cpu_miss_keys = Int[]
     gpu_miss_keys = Int[]
-    if decode_batch && !stage_decode
+    # A missing expert cannot be staged without a device slot. In that case
+    # every miss belongs to the CPU, regardless of the requested CPU share.
+    # Otherwise stage_expert_tensors! returns nothing and loses the contribution.
+    if gm.expert_stage_n == 0 || (decode_batch && !stage_decode)
         cpu_miss_keys = miss_keys
     elseif decode_batch && stage_decode
-        gpu_miss_keys = miss_keys
-    elseif !use_cpu && gm.expert_stage_n == 0
         gpu_miss_keys = miss_keys
     elseif use_cpu && !isempty(miss_keys)
         count_m = length(miss_keys)
