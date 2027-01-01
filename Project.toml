@@ -1,0 +1,38 @@
+name = "InferStrata"
+uuid = "1f960c5b-a927-4f9e-8bee-ef253cc93fb6"
+version = "0.1.0"
+authors = ["varlad <chetan.verdhan8@gmail.com>"]
+
+[deps]
+Base64 = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"
+BufferIO = "ff366017-094f-4144-bd70-a828a0d67152"
+HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Mantle = "8f4c1f2e-6a3d-4b71-9c05-2e7d8a1b6f34"
+Mmap = "a63ad114-7e13-5084-954f-fe012c677804"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
+StructUtils = "ec057cc2-7a8d-4b58-b3b3-92acb9f63b42"
+ThreadPinning = "811555cd-349b-4f26-b7bc-1f208b848042"
+
+[weakdeps]
+Lava = "3a680b1f-cb25-4bee-9cf7-bc880b76dc8c"
+
+[extensions]
+InferStrataVulkanExt = "Lava"
+
+[compat]
+BufferIO = "0.3.4"
+HTTP = "2.19.0"
+JSON = "1.15.0"
+KernelAbstractions = "0.10.9"
+Lava = "0.2"
+Mantle = "0.1.0"
+StructUtils = "2.13.1"
+ThreadPinning = "1.1.1"
+
+[apps.inferstrata]
+julia_flags = ["--threads=auto", "--startup-file=no"]
