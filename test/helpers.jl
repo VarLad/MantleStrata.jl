@@ -235,3 +235,30 @@ function build_synthetic_qwen4(path; qsa=false, moe=false, ple=false, mtp=false,
     end
     write_gguf(path, kvs, tensors)
 end
+
+# Plain attention fixture to exercise the workspace independently of model downloads.
+function build_dense_qwen3(path)
+    kv = Pair["general.architecture" => (:str, "qwen3"),
+              "qwen3.attention.layer_norm_rms_epsilon" => (:f32, 1f-6)]
+    for (name, value) in (("block_count", 1), ("embedding_length", 64),
+                           ("attention.head_count", 2), ("attention.head_count_kv", 1),
+                           ("feed_forward_length", 128), ("context_length", 64))
+        push!(kv, "qwen3." * name => (:u32, value))
+    end
+    tensors = Any[]
+    function add(name, dims)
+        data = lcg_values(42 + length(tensors), prod(dims); scale=0.1,
+                          bias=length(dims) == 1 ? 1 : 0)
+        push!(tensors, (name * ".weight", dims, 0, data))
+    end
+    add("token_embd", [64, 32])
+    add("output_norm", [64])
+    for (name, dims) in (("attn_norm", [64]), ("post_attention_norm", [64]),
+                         ("attn_q_norm", [32]), ("attn_k_norm", [32]),
+                         ("attn_q", [64,64]), ("attn_k", [64,32]), ("attn_v", [64,32]),
+                         ("attn_output", [64,64]), ("ffn_gate", [64,128]),
+                         ("ffn_up", [64,128]), ("ffn_down", [128,64]))
+        add("blk.0." * name, dims)
+    end
+    write_gguf(path, kv, tensors)
+end

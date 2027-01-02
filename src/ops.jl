@@ -159,6 +159,13 @@ function release_softmax!(x::AbstractVector{Float32})
     return softmax!(x)
 end
 
+# Scratch belongs to one sampler, never to the model shared by requests.
+struct SamplingWorkspace
+    candidates::Vector{Tuple{Int,Float32}}
+    counts::Dict{Int,Int}
+end
+SamplingWorkspace() = SamplingWorkspace(Tuple{Int,Float32}[], Dict{Int,Int}())
+
 mutable struct Sampler
     temp::Float32
     top_k::Int
@@ -178,6 +185,7 @@ mutable struct Sampler
     in_tool::Bool
     think_temp::Union{Nothing,Float32}
     answer_temp::Union{Nothing,Float32}
+    workspace::SamplingWorkspace
 end
 
 function Sampler(; temp=0.0f0, top_k=0, top_p=1.0f0, min_p=0.0f0, presence=0.0f0, frequency=0.0f0,
@@ -188,23 +196,23 @@ function Sampler(; temp=0.0f0, top_k=0, top_p=1.0f0, min_p=0.0f0, presence=0.0f0
             Float32(frequency), Float32(repeat), Int(last_n), UInt64(rng), Float32(dry_mult),
             Float32(dry_base), Int(dry_allowed), dry_breakers, tool_tags, Int[], false,
             think_temp === nothing ? nothing : Float32(think_temp),
-            answer_temp === nothing ? nothing : Float32(answer_temp))
+            answer_temp === nothing ? nothing : Float32(answer_temp), SamplingWorkspace())
 end
 
 greedy_sampler() = Sampler()
 
 has_penalties(s::Sampler) = s.dry_mult > 0 || (s.last_n != 0 && (s.repeat != 1 || s.presence != 0 || s.frequency != 0))
 
-function dry_penalties(s::Sampler)
+# Counts are consumed before DRY starts, so both phases can share one table.
+function dry_lengths!(s::Sampler)
+    best = empty!(s.workspace.counts)
     h = s.hist
     n = length(h)
-    (s.dry_mult <= 0 || n < 2) && return Tuple{Int,Float32}[]
-    hmax = max(0, n - 4096)
+    (s.dry_mult <= 0 || n < 2) && return best
     brk = t -> t < length(s.dry_breakers) && s.dry_breakers[t + 1]
     last = h[n]
-    brk(last) && return Tuple{Int,Float32}[]
+    brk(last) && return best
     min_len = max(s.dry_allowed, 1)
-    best = Dict{Int,Int}()
     for i in 0:(n - 2)
         h[i + 1] != last && continue
         len = 1
@@ -216,14 +224,20 @@ function dry_penalties(s::Sampler)
             best[e] = max(get(best, e, 0), len)
         end
     end
-    [(t, s.dry_mult * s.dry_base^(len - min_len)) for (t, len) in best]
+    return best
+end
+
+function dry_penalties(s::Sampler)
+    [(t, s.dry_mult * s.dry_base^(len - max(s.dry_allowed, 1))) for (t, len) in dry_lengths!(s)]
 end
 
 function apply_penalties!(s::Sampler, logits::AbstractVector{Float32})
+    # Default sampling has no penalties. Avoid copying and counting the history.
+    has_penalties(s) || return logits
     if !s.in_tool
         n = s.last_n < 0 ? length(s.hist) : s.last_n
-        last = s.hist[max(1, length(s.hist) - n + 1):end]
-        counts = Dict{Int,Int}()
+        last = @view s.hist[max(1, length(s.hist) - n + 1):end]
+        counts = empty!(s.workspace.counts)
         for t in last
             counts[t] = get(counts, t, 0) + 1
         end
@@ -237,7 +251,9 @@ function apply_penalties!(s::Sampler, logits::AbstractVector{Float32})
                 logits[t + 1] -= s.presence + s.frequency * cnt
             end
         end
-        for (t, p) in dry_penalties(s)
+        s.dry_mult > 0 || return logits
+        for (t, len) in dry_lengths!(s)
+            p = s.dry_mult * s.dry_base^(len - max(s.dry_allowed, 1))
             t + 1 <= length(logits) && (logits[t + 1] -= p)
         end
     end
@@ -251,10 +267,16 @@ rand01!(s::Sampler) = begin
     Float32(x >> 40) / Float32(1 << 24)
 end
 
-function filter_candidates!(s::Sampler, c::Vector{Tuple{Int,Float32}})
-    sort!(c; by = x -> (-x[2], x[1]))
-    if s.top_k > 0 && s.top_k < length(c)
+function filter_candidates!(s::Sampler, c::Vector{Tuple{Int,Float32}}, ordered::Bool=false)
+    # Keep the token ID as a tie-breaker, including at the cutoff.
+    rank = x -> (-x[2], x[1])
+    if ordered
+        # Already sorted and bounded by the streaming selection below.
+    elseif s.top_k > 0 && s.top_k < length(c)
+        sort!(c; alg=PartialQuickSort(1:s.top_k), by=rank)
         resize!(c, s.top_k)
+    else
+        sort!(c; by=rank, alg=QuickSort)
     end
     total = sum(x -> x[2], c; init = 0.0f0)
     acc = 0.0f0
@@ -274,19 +296,40 @@ function filter_candidates!(s::Sampler, c::Vector{Tuple{Int,Float32}})
     return c
 end
 
-function candidates(s::Sampler, logits::AbstractVector{Float32})
+# Tokens arrive in ID order, so equal weights stay in their original order.
+# Only insert candidates that beat the current cutoff. Avoid a vocabulary-sized
+# array for the small top-k values typically used during generation.
+@inline function insert_candidate!(c, k, id, weight)
+    if length(c) < k
+        push!(c, (id, weight))
+    elseif weight <= last(c)[2]
+        return
+    end
+    j = length(c)
+    while j > 1 && c[j-1][2] < weight
+        c[j] = c[j-1]
+        j -= 1
+    end
+    c[j] = (id, weight)
+end
+
+# The mutating variant borrows storage until the next sample.
+candidates(s::Sampler, logits::AbstractVector{Float32}) = copy(candidates!(s, logits))
+
+function candidates!(s::Sampler, logits::AbstractVector{Float32})
     m = maximum(logits)
     lo = m - 21.0f0 * s.temp
-    c = Tuple{Int,Float32}[]
+    c = empty!(s.workspace.candidates)
+    bounded = 0 < s.top_k <= 128
     for (i, l) in enumerate(logits)
         if l >= lo
             x = (l - m) / s.temp
             if x > -20.0f0
-                push!(c, (i - 1, exp(x)))
+                bounded ? insert_candidate!(c, s.top_k, i - 1, exp(x)) : push!(c, (i - 1, exp(x)))
             end
         end
     end
-    filter_candidates!(s, c)
+    filter_candidates!(s, c, bounded)
     return c
 end
 
@@ -331,7 +374,7 @@ function accept_token!(s::Sampler, logits::AbstractVector{Float32}, draft::Int)
         return (l == draft, l)
     else
         apply_penalties!(s, logits)
-        c = candidates(s, logits)
+        c = candidates!(s, logits)
         isempty(c) && error("the forward pass produced NaN or infinite logits")
         q = 0.0f0
         for (tok, w) in c
@@ -345,7 +388,7 @@ function accept_token!(s::Sampler, logits::AbstractVector{Float32}, draft::Int)
             note_token!(s, draft)
             return (true, draft)
         end
-        c2 = Tuple{Int,Float32}[(tok, w) for (tok, w) in c if tok != draft]
+        c2 = filter!(x -> x[1] != draft, c)
         x = draw(s, c2)
         note_token!(s, x)
         return (false, x)
@@ -361,7 +404,7 @@ function pick!(s::Sampler, logits::AbstractVector{Float32})
         return l
     else
         apply_penalties!(s, logits)
-        c = candidates(s, logits)
+        c = candidates!(s, logits)
         l = draw(s, c)
         note_token!(s, l)
         return l

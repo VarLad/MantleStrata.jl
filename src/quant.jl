@@ -112,7 +112,7 @@ function block_bytes(t::GgmlType)
     t == MXFP4 && return 17
     t == NVFP4 && return 36
     t == MXFP8 && return 33
-    error("unknown ggml type $t")
+    error("unknown ggml type id $(Int(t))")
 end
 
 row_bytes(t::GgmlType, n::Integer) = (n ÷ block_elems(t)) * block_bytes(t)
@@ -381,11 +381,10 @@ function dequant_block!(dst::AbstractVector{Float32}, doff::Int, ty::GgmlType, b
                 q2 = (Int(at(ql + l + 32) & 0x0f) | (((Int(at(qh + l)) >> 2) & 3) << 4)) - 32
                 q3 = (Int(at(ql + l) >> 4) | (((Int(at(qh + l)) >> 4) & 3) << 4)) - 32
                 q4 = (Int(at(ql + l + 32) >> 4) | (((Int(at(qh + l)) >> 6) & 3) << 4)) - 32
-                scv(i) = d * Float32(reinterpret(Int8, at(sc + i)))
-                put(yo + l, scv(is) * Float32(q1))
-                put(yo + l + 32, scv(is + 2) * Float32(q2))
-                put(yo + l + 64, scv(is + 4) * Float32(q3))
-                put(yo + l + 96, scv(is + 6) * Float32(q4))
+                put(yo + l, (d * Float32(reinterpret(Int8, at(sc + is + 0)))) * Float32(q1))
+                put(yo + l + 32, (d * Float32(reinterpret(Int8, at(sc + is + 2)))) * Float32(q2))
+                put(yo + l + 64, (d * Float32(reinterpret(Int8, at(sc + is + 4)))) * Float32(q3))
+                put(yo + l + 96, (d * Float32(reinterpret(Int8, at(sc + is + 6)))) * Float32(q4))
             end
         end
     elseif ty == IQ1S

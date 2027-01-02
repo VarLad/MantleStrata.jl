@@ -71,8 +71,8 @@ end
 @inline function kv_put_u16!(v::Vector{UInt8}, o::Int, u::UInt16)
     v[o] = UInt8(u & 0xff); v[o + 1] = UInt8(u >> 8)
 end
-@inline kv_get_u16(v::Vector{UInt8}, o::Int) = UInt16(v[o]) | (UInt16(v[o + 1]) << 8)
-@inline kv_get_u32(v::Vector{UInt8}, o::Int) = UInt32(v[o]) | (UInt32(v[o + 1]) << 8) | (UInt32(v[o + 2]) << 16) | (UInt32(v[o + 3]) << 24)
+@inline kv_get_u16(v::AbstractVector{UInt8}, o::Int) = UInt16(v[o]) | (UInt16(v[o + 1]) << 8)
+@inline kv_get_u32(v::AbstractVector{UInt8}, o::Int) = UInt32(v[o]) | (UInt32(v[o + 1]) << 8) | (UInt32(v[o + 2]) << 16) | (UInt32(v[o + 3]) << 24)
 @inline function kv_put_u32!(v::Vector{UInt8}, o::Int, u::UInt32)
     v[o] = UInt8(u & 0xff); v[o + 1] = UInt8((u >> 8) & 0xff)
     v[o + 2] = UInt8((u >> 16) & 0xff); v[o + 3] = UInt8((u >> 24) & 0xff)
@@ -226,6 +226,74 @@ function kv_load_q(k::KvBuf, headrow::Int, w::Int)
     return 0.0f0
 end
 
+# Q8 stores one scale per 32 values. Load it once per block while keeping
+# the reference order of the dot product (no reassociation).
+@inline function q8_scale(data, start, hd, block)
+    Float32(reinterpret(Float16, kv_get_u16(data, start + hd + 2*block + 1)))
+end
+
+# A key contributes one scalar in column order. A value updates independent
+# output lanes. Specialize on the weight type (nothing for keys) so both
+# operations share the unpacking code without a branch inside the loop.
+@inline kv_accumulate!(v, i, x, s, ::Nothing) = s + v[i] * x
+@inline function kv_accumulate!(v, i, x, s, weight::Float32)
+    v[i] += weight * x
+    return s
+end
+
+# Full quantized heads only. Partial reads still use kv_load_q. Read each
+# block's metadata once and consume packed bytes directly, with no scratch
+# vector. Do not reassociate the sum or fold the scale into the weight:
+# either change can alter the last bits of attention scores or activations.
+@inline function kv_packed!(k, off, v, weight, ::Val{mode}) where mode
+    hd = k.hd
+    data = k.data8
+    stride = cpu_kv_rowbytes(mode, hd)
+    start = (off ÷ hd) * stride + 1
+    1 <= start <= length(data) - stride + 1 || throw(BoundsError(data, start))
+    s = 0f0
+    for b in 0:(hd ÷ 32 - 1)
+        col = 32*b
+        if mode === :q4
+            d = Float32(reinterpret(Float16, kv_get_u16(data, start + hd ÷ 2 + 2*b)))
+            @inbounds for j in 0:15
+                byte = data[start + 16*b + j]
+                lo = Float32(Int32(byte & 0x0f) - Int32(8)) * d
+                hi = Float32(Int32(byte >> 4) - Int32(8)) * d
+                s = kv_accumulate!(v, col + 2*j + 1, lo, s, weight)
+                s = kv_accumulate!(v, col + 2*j + 2, hi, s, weight)
+            end
+        elseif mode === :q5
+            # Each byte pairs columns 16 apart. Visit the low half first
+            # to keep the key reduction in exactly the scalar decoder's order.
+            bo = start + 22*b
+            d = Float32(reinterpret(Float16, kv_get_u16(data, bo)))
+            bits = kv_get_u32(data, bo + 2)
+            for half in 0:1
+                @inbounds for j in 0:15
+                    lane = 16*half + j
+                    low = (data[bo + 6 + j] >> (4*half)) & 0x0f
+                    high = ((bits >> lane) & 0x01) << 4
+                    x = Float32(Int32(low | high) - Int32(16)) * d
+                    s = kv_accumulate!(v, col + lane + 1, x, s, weight)
+                end
+            end
+        else # Q2 stores separate arrays of scales and minima after the codes.
+            sc = start + hd ÷ 4 + 2*b
+            d = Float32(reinterpret(Float16, kv_get_u16(data, sc)))
+            mn = Float32(reinterpret(Float16, kv_get_u16(data, sc + hd ÷ 16)))
+            @inbounds for j in 0:7
+                byte = data[start + 8*b + j]
+                for lane in 0:3
+                    x = Float32((byte >> (2*lane)) & 0x03) * d + mn
+                    s = kv_accumulate!(v, col + 4*j + lane + 1, x, s, weight)
+                end
+            end
+        end
+    end
+    return s
+end
+
 function kdot(k::KvBuf, off::Int, q::AbstractVector{Float32})
     s = 0.0f0
     n = length(q)
@@ -238,6 +306,21 @@ function kdot(k::KvBuf, off::Int, q::AbstractVector{Float32})
         @inbounds @simd for i in 1:n
             s += q[i] * k.data32[off + i]
         end
+    elseif k.precision == :q8 && hd == n && hd > 0 && hd % 32 == 0
+        start = (off ÷ hd) * cpu_kv_rowbytes(:q8, hd)
+        data = k.data8
+        for b in 0:(hd ÷ 32 - 1)
+            scale = q8_scale(data, start, hd, b)
+            @inbounds for i in (32*b+1):(32*b+32)
+                s += q[i] * (Float32(reinterpret(Int8, data[start+i])) * scale)
+            end
+        end
+    elseif k.precision == :q4 && hd == n && hd > 0 && hd % 32 == 0
+        return kv_packed!(k, off, q, nothing, Val(:q4))
+    elseif k.precision == :q5 && hd == n && hd > 0 && hd % 32 == 0
+        return kv_packed!(k, off, q, nothing, Val(:q5))
+    elseif k.precision == :q2 && hd == n && hd > 0 && hd % 32 == 0
+        return kv_packed!(k, off, q, nothing, Val(:q2))
     else
         headrow = hd > 0 ? off ÷ hd : 0
         @inbounds for i in 1:n
@@ -258,6 +341,21 @@ function kaxpy!(k::KvBuf, off::Int, weight::Float32, out::AbstractVector{Float32
         @inbounds @simd for i in 1:n
             out[i] += weight * k.data32[off + i]
         end
+    elseif k.precision == :q8 && hd == n && hd > 0 && hd % 32 == 0
+        start = (off ÷ hd) * cpu_kv_rowbytes(:q8, hd)
+        data = k.data8
+        for b in 0:(hd ÷ 32 - 1)
+            scale = q8_scale(data, start, hd, b)
+            @inbounds for i in (32*b+1):(32*b+32)
+                out[i] += weight * (Float32(reinterpret(Int8, data[start+i])) * scale)
+            end
+        end
+    elseif k.precision == :q4 && hd == n && hd > 0 && hd % 32 == 0
+        kv_packed!(k, off, out, weight, Val(:q4))
+    elseif k.precision == :q5 && hd == n && hd > 0 && hd % 32 == 0
+        kv_packed!(k, off, out, weight, Val(:q5))
+    elseif k.precision == :q2 && hd == n && hd > 0 && hd % 32 == 0
+        kv_packed!(k, off, out, weight, Val(:q2))
     else
         headrow = hd > 0 ? off ÷ hd : 0
         @inbounds for i in 1:n
@@ -292,6 +390,8 @@ mutable struct AttnState
     window::Int
 end
 
+abstract type AbstractDecodeWorkspace end
+
 mutable struct State
     layers::Vector{Any}
     pos::Int
@@ -301,6 +401,7 @@ mutable struct State
     ple_prev::Vector{Int}
     saved::Union{Nothing,Any}
     undo::Union{Nothing,Any}
+    workspace::Union{Nothing,AbstractDecodeWorkspace}
 end
 
 function State(c::ModelConfig; kv_precision::Symbol=:f32)
@@ -318,11 +419,12 @@ function State(c::ModelConfig; kv_precision::Symbol=:f32)
         end
     end
     plelen = c.n_embd_ple > 0 ? PLE_HIST * c.hc_n * c.n_embd : 0
-    State(layers, 0, [0, 0, 0, 0], kv_precision, zeros(Float32, plelen), [-1, -1], nothing, nothing)
+    State(layers, 0, [0, 0, 0, 0], kv_precision, zeros(Float32, plelen), [-1, -1], nothing, nothing, nothing)
 end
 
 function reset_state!(st::State, c::ModelConfig)
     fresh = State(c; kv_precision=st.kv_precision)
+    st.workspace = nothing
     st.layers = fresh.layers
     st.pos = 0
     st.rope_pos = [0, 0, 0, 0]
@@ -544,13 +646,11 @@ end
 function ple_append_rows!(m::Model, prev::Vector{Int}, token::Int, rows::Vector{UInt64})
     p = m.ple
     p === nothing && return rows
-    ctx = Int[token, 0, 0]
-    cut = false
-    for s in 1:2
-        t = prev[s]
-        cut = cut || t < 0 || t == p.eos
-        ctx[s + 1] = cut ? p.eos : t
-    end
+    # The n-gram has a fixed width. Do not allocate a three-element array
+    # per token, and never cross an EOS boundary when looking backwards.
+    cut = prev[1] < 0 || prev[1] == p.eos
+    ctx = (token, cut ? p.eos : prev[1],
+           cut || prev[2] < 0 ? p.eos : prev[2])
     old0 = prev[1]
     prev[1] = token
     prev[2] = old0
@@ -576,9 +676,8 @@ function ple_read_one_row!(p::Ple, row::UInt64, dst::SubArray{Float32,1,Vector{F
     if p.rows_mode == :disk && p.fd >= 0
         buf = nothing
         if p.cache_max > 0
-            lock(p.cache_lock) do
-                buf = get(p.cache, row, nothing)
-            end
+            # Avoid a captured mutable binding even on the in-memory path.
+            @lock p.cache_lock buf = get(p.cache, row, nothing)
         end
         if buf === nothing
             buf = Vector{UInt8}(undef, p.row_bytes)
@@ -586,8 +685,7 @@ function ple_read_one_row!(p::Ple, row::UInt64, dst::SubArray{Float32,1,Vector{F
                           p.fd, buf, p.row_bytes, Int64(p.file_off + Int(row) * p.row_bytes))
             nread == p.row_bytes || error("PLE row $row: short read")
             if p.cache_max > 0
-                evicted = nothing
-                lock(p.cache_lock) do
+                @lock p.cache_lock begin
                     if !haskey(p.cache, row)
                         if length(p.cache) >= p.cache_max
                             evicted = popfirst!(p.cache_order)
@@ -645,16 +743,16 @@ function ple_embed(m::Model, prev::Vector{Int}, token::Integer)
 end
 
 function ple_mix!(m::Model, il::Int, r::AbstractVector{Float32}, key_raw::AbstractVector{Float32},
-                  value::AbstractVector{Float32}, hist::Vector{Float32})
+                  value::AbstractVector{Float32}, hist::Vector{Float32}, ws=nothing)
     c = m.cfg
     n = c.n_embd
     d = length(r)
     hc = d ÷ n
-    key = Vector{Float32}(undef, d)
-    query = Vector{Float32}(undef, d)
-    gnorm!(m, key_raw, fvec(m, il, "ple_norm_key.weight", d), key)
-    gnorm!(m, r, fvec(m, il, "ple_norm_query.weight", d), query)
-    gated = Vector{Float32}(undef, d)
+    key = ws === nothing ? Vector{Float32}(undef, d) : ws.ple_key
+    query = ws === nothing ? Vector{Float32}(undef, d) : ws.ple_query
+    gnorm!(m, key_raw, (ws === nothing ? fvec(m, il, "ple_norm_key.weight", d) : ws.layers[il+1].norms[:ple_norm_key]), key)
+    gnorm!(m, r, (ws === nothing ? fvec(m, il, "ple_norm_query.weight", d) : ws.layers[il+1].norms[:ple_norm_query]), query)
+    gated = ws === nothing ? Vector{Float32}(undef, d) : ws.ple_gated
     for ch in 0:(hc - 1)
         off = ch * n
         s = 0.0f0
@@ -668,9 +766,9 @@ function ple_mix!(m::Model, il::Int, r::AbstractVector{Float32}, key_raw::Abstra
             gated[off + i] = value[i] * gate
         end
     end
-    norm = Vector{Float32}(undef, d)
-    gnorm!(m, gated, fvec(m, il, "ple_norm_conv.weight", d), norm)
-    kw = fvec(m, il, "ple_conv1d.weight", PLE_KERNEL * d)
+    norm = ws === nothing ? Vector{Float32}(undef, d) : ws.ple_norm
+    gnorm!(m, gated, (ws === nothing ? fvec(m, il, "ple_norm_conv.weight", d) : ws.layers[il+1].norms[:ple_norm_conv]), norm)
+    kw = (ws === nothing ? fvec(m, il, "ple_conv1d.weight", PLE_KERNEL * d) : ws.layers[il+1].norms[:ple_conv1d])
     # kw layout: channel i, tap k => kw[i*PLE_KERNEL + k] (0-based)
     for i in 0:(d - 1)
         acc = kw[i * PLE_KERNEL + PLE_KERNEL] * norm[i + 1]
@@ -735,19 +833,35 @@ end
 # --- DeltaNet ---
 function deltanet_mix!(m::Model, il::Int, qkv::AbstractVector{Float32}, z::AbstractVector{Float32},
                        beta_raw::AbstractVector{Float32}, alpha_raw::AbstractVector{Float32},
-                       conv::Vector{Float32}, s::Vector{Float32})
+                       conv::Vector{Float32}, s::Vector{Float32}, ws=nothing)
     c = m.cfg
     dk = c.ssm_d_state; nk = c.ssm_n_group; nv = c.ssm_dt_rank
     dv = ssm_dv(c)
     channels = c.ssm_d_inner + 2 * nk * dk
     kw = c.ssm_conv
-    beta = [sigmoid(b) for b in beta_raw]
-    dt_bias = tensor_to_f32(layer_tensor(m.w, il, "ssm_dt.bias"))
-    a = tensor_to_f32(layer_tensor(m.w, il, "ssm_a"))
-    g = [softplus(alpha_raw[i] + dt_bias[i]) * a[i] for i in 1:nv]
-
-    w = fvec(m, il, "ssm_conv1d.weight", channels * kw)
-    y = Vector{Float32}(undef, channels)
+    # Keep one recurrence implementation. Only buffer ownership and the
+    # source of the immutable weights differ between reference and workspace.
+    if ws === nothing
+        beta = similar(beta_raw)
+        dt_bias = tensor_to_f32(layer_tensor(m.w, il, "ssm_dt.bias"))
+        a = tensor_to_f32(layer_tensor(m.w, il, "ssm_a"))
+        g = similar(alpha_raw)
+        w = fvec(m, il, "ssm_conv1d.weight", channels * kw)
+        y = Vector{Float32}(undef, channels)
+        norm_w = tensor_to_f32(layer_tensor(m.w, il, "ssm_norm.weight"))
+    else
+        norms = ws.layers[il+1].norms
+        w, norm_w = norms[:ssm_conv1d], norms[:ssm_norm]
+        dt_bias, a = norms[:ssm_dt], norms[:ssm_a]
+        # Both raw projections are dead after this transform.
+        beta, g, y = beta_raw, alpha_raw, ws.conv_out
+    end
+    # An explicit loop also avoids capturing the branch-local weight vectors
+    # in a comprehension, which would box every scalar in the hot path.
+    for i in 1:nv
+        beta[i] = sigmoid(beta_raw[i])
+        g[i] = softplus(alpha_raw[i] + dt_bias[i]) * a[i]
+    end
     for ch in 0:(channels - 1)
         acc = 0.0f0
         for k in 0:(kw - 2)
@@ -770,10 +884,9 @@ function deltanet_mix!(m::Model, il::Int, qkv::AbstractVector{Float32}, z::Abstr
         off = hd * dk + 1
         l2_norm!(view(y, off:(off + dk - 1)), c.eps)
     end
-    norm_w = tensor_to_f32(layer_tensor(m.w, il, "ssm_norm.weight"))
     scale = 1.0f0 / sqrt(Float32(dk))
     gate = c.arch == "qwen4exp" ? sigmoid : silu
-    out = Vector{Float32}(undef, nv * dv)
+    out = ws === nothing ? Vector{Float32}(undef, nv * dv) : ws.delta_out
     for vh in 0:(nv - 1)
         kh = c.k_interleave ? vh ÷ (nv ÷ nk) : vh % nk
         qh = view(q, (kh * dk + 1):((kh + 1) * dk))
@@ -784,7 +897,7 @@ function deltanet_mix!(m::Model, il::Int, qkv::AbstractVector{Float32}, z::Abstr
         for idx in (sm_off + 1):(sm_off + dv * dk)
             s[idx] *= decay
         end
-        o = Vector{Float32}(undef, dv)
+        o = ws === nothing ? Vector{Float32}(undef, dv) : ws.delta_head
         for j in 0:(dv - 1)
             row_off = sm_off + j * dk
             sk = 0.0f0
@@ -821,7 +934,7 @@ function deltanet(m::Model, il::Int, h::AbstractVector{Float32}, conv::Vector{Fl
 end
 
 # --- QSA ---
-function qsa_append!(m::Model, il::Int, ik::Vector{Float32}, raw::AbstractVector{Float32}, pos::Int)
+function qsa_append!(m::Model, il::Int, ik::Vector{Float32}, raw::AbstractVector{Float32}, pos::Int, ws=nothing)
     d = m.cfg.idx_head_dim
     start = (pos ÷ QSA_POOL) * d
     if mod(pos, QSA_POOL) == 0
@@ -837,6 +950,16 @@ function qsa_append!(m::Model, il::Int, ik::Vector{Float32}, raw::AbstractVector
     end
     if mod(pos + 1, QSA_POOL) == 0
         blockstart = pos + 1 - QSA_POOL
+        if ws !== nothing
+            # A completed block rotates at its first token, not at the last
+            # token that triggered this update. Leave the current RoPE table intact.
+            block = view(ik, start+1:start+d)
+            rms_norm!(block, block, ws.layers[il+1].norms[:index_k], m.cfg.eps)
+            fill!(ws.block_pos, blockstart)
+            hybrid_rope!(ws.block_cs, m.cfg, blockstart, ws.block_pos)
+            apply_rope_cs!(block, ws.block_cs)
+            return
+        end
         block = ik[start+1:start+d]
         normw = tensor_to_f32(layer_tensor(m.w, il, "indexer.k_norm.weight"))
         mean = copy(block)
@@ -849,19 +972,19 @@ function qsa_append!(m::Model, il::Int, ik::Vector{Float32}, raw::AbstractVector
 end
 
 function qsa_select(m::Model, il::Int, qr::AbstractVector{Float32}, ik::Vector{Float32}, pos::Int,
-                    rope_pos::Vector{Int})
+                    rope_pos::Vector{Int}, ws=nothing)
     c = m.cfg
     nh = c.idx_n_head; d = c.idx_head_dim
     nb = (pos + 1) ÷ QSA_POOL
     top = c.idx_top_k ÷ QSA_POOL
-    qn = tensor_to_f32(layer_tensor(m.w, il, "indexer.q_norm.weight"))
-    q = Vector{Float32}(undef, nh * d)
+    qn = ws === nothing ? tensor_to_f32(layer_tensor(m.w, il, "indexer.q_norm.weight")) : ws.layers[il+1].norms[:index_q]
+    q = ws === nothing ? Vector{Float32}(undef, nh * d) : qr
     for i in 0:(nh - 1)
         qh = view(q, (i * d + 1):((i + 1) * d))
         rms_norm!(qh, view(qr, (i * d + 1):((i + 1) * d)), qn, c.eps)
-        apply_rope!(m, il, qh, pos, rope_pos)
+        ws === nothing ? apply_rope!(m, il, qh, pos, rope_pos) : apply_rope_cs!(qh, ws.cs)
     end
-    score = Vector{Float32}(undef, nb)
+    score = ws === nothing ? Vector{Float32}(undef, nb) : resize!(ws.block_scores, nb)
     scale = sqrt(Float32(d))
     for b in 0:(nb - 1)
         s = 0.0f0
@@ -876,9 +999,10 @@ function qsa_select(m::Model, il::Int, qr::AbstractVector{Float32}, ik::Vector{F
         end
         score[b + 1] = s / scale
     end
-    blocks = top_k(score, top)
-    sort!(blocks)
-    cells = Int[]
+    blocks = ws === nothing ? top_k(score, top) : select_indices!(ws.blocks, score, top)
+    # Attention accumulates in token order, independently of the QSA ranking.
+    sort!(blocks; alg=QuickSort)
+    cells = ws === nothing ? Int[] : empty!(ws.cells)
     for b in blocks
         for x in (b * QSA_POOL):(b * QSA_POOL + QSA_POOL - 1)
             push!(cells, x)
@@ -906,59 +1030,74 @@ function qsa(m::Model, il::Int, h::AbstractVector{Float32}, ik::Vector{Float32},
 end
 
 # --- attention ---
+# Dense windows are contiguous. Only sparse QSA needs an explicit index vector.
 function attention_cells(m::Model, il::Int, pos::Int)
     c = m.cfg
     if il < length(c.swa) && c.swa[il + 1]
-        return collect(max(0, pos + 1 - c.n_swa):pos)
+        return max(0, pos + 1 - c.n_swa):pos
     end
-    return collect(0:pos)
+    return 0:pos
 end
 
 function attn_mix!(m::Model, il::Int, qg::AbstractVector{Float32}, kraw::AbstractVector{Float32},
                    v::AbstractVector{Float32}, kc::KvBuf, vc::KvBuf, window::Int,
-                   cells::Vector{Int}, pos::Int, rope_pos::Vector{Int})
+                   cells::AbstractVector{Int}, pos::Int, rope_pos::Vector{Int}, ws=nothing)
     c = m.cfg
     use_rope = il < length(c.rope_layer) ? c.rope_layer[il + 1] : true
-    sinks = c.attn_sinks ? tensor_to_f32(layer_tensor(m.w, il, "attn_sinks.weight")) : nothing
+    # Both workspace constructors exclude sinks. Keep lazy weight lookup
+    # confined to the general decoder, including during type inference.
+    sinks = ws === nothing && c.attn_sinks ? tensor_to_f32(layer_tensor(m.w, il, "attn_sinks.weight")) : nothing
     hd = c.head_dim; nh = c.n_head; nkv = c.n_head_kv
     qs = c.q_gate ? 2 * hd : hd
-    qn = tensor_to_f32(layer_tensor(m.w, il, "attn_q_norm.weight"))
-    kn = tensor_to_f32(layer_tensor(m.w, il, "attn_k_norm.weight"))
-    q = Vector{Float32}(undef, nh * hd)
+    # Workspace projections are private, so normalization can overwrite them.
+    qn = ws === nothing ? tensor_to_f32(layer_tensor(m.w, il, "attn_q_norm.weight")) : ws.layers[il+1].qnorm
+    kn = ws === nothing ? tensor_to_f32(layer_tensor(m.w, il, "attn_k_norm.weight")) : ws.layers[il+1].knorm
+    q = ws === nothing ? Vector{Float32}(undef, nh * hd) : ws.q
     for i in 0:(nh - 1)
         qo = i * hd + 1
         src = view(qg, (i * qs + 1):(i * qs + hd))
         qh = view(q, qo:(qo + hd - 1))
         rms_norm!(qh, src, qn, c.eps)
-        use_rope && apply_rope!(m, il, qh, pos, rope_pos)
+        use_rope && (ws === nothing ? apply_rope!(m, il, qh, pos, rope_pos) : apply_rope_cs!(qh, ws.cs))
     end
-    k = Vector{Float32}(undef, nkv * hd)
+    k = ws === nothing ? Vector{Float32}(undef, nkv * hd) : ws.k
     for i in 0:(nkv - 1)
         ko = i * hd + 1
         src = view(kraw, (i * hd + 1):((i + 1) * hd))
         kh = view(k, ko:(ko + hd - 1))
         rms_norm!(kh, src, kn, c.eps)
-        use_rope && apply_rope!(m, il, kh, pos, rope_pos)
+        use_rope && (ws === nothing ? apply_rope!(m, il, kh, pos, rope_pos) : apply_rope_cs!(kh, ws.cs))
     end
     kwrite_row!(kc, pos, k, window)
     kwrite_row!(vc, pos, v, window)
     scale = 1.0f0 / sqrt(Float32(hd))
-    out = zeros(Float32, nh * hd)
-    sc = Vector{Float32}(undef, length(cells))
-    for i in 0:(nh - 1)
-        g = i ÷ (nh ÷ nkv)
-        qh = view(q, (i * hd + 1):((i + 1) * hd))
-        for (ci, t) in enumerate(cells)
-            slot = ring_slot(t, window)
-            off = (slot * nkv + g) * hd
-            sc[ci] = kdot(kc, off, qh) * scale
-        end
-        softmax_sink!(sc, sinks === nothing ? nothing : sinks[i + 1])
-        oh = view(out, (i * hd + 1):((i + 1) * hd))
-        for (ci, t) in enumerate(cells)
-            slot = ring_slot(t, window)
-            off = (slot * nkv + g) * hd
-            kaxpy!(vc, off, sc[ci], oh)
+    out = ws === nothing ? zeros(Float32, nh * hd) : fill!(ws.mixed, 0f0)
+    # Each query in a GQA group sees the same packed key/value row.
+    # Keep the general path for sinks, single-query groups and float/Q8
+    # caches, whose direct loads are cheaper than staging a decoded row.
+    if ws !== nothing && nh > nkv && nh % nkv == 0 && hd % 32 == 0 &&
+       kc.hd == vc.hd == hd && packed_head(kc) && packed_head(vc)
+        # Amortize worker startup over enough positions. Parallelize across
+        # KV groups only, leaving each head's arithmetic order unchanged.
+        parallel = nkv > 1 && Threads.nthreads() > 1 && length(cells)*hd >= 2048
+        grouped_attention!(out, ws.scores, q, kc, vc, cells, window, hd, nh, nkv, scale, parallel)
+    else
+        sc = ws === nothing ? Vector{Float32}(undef, length(cells)) : resize!(ws.scores, length(cells))
+        for i in 0:(nh - 1)
+            g = i ÷ (nh ÷ nkv)
+            qh = view(q, (i * hd + 1):((i + 1) * hd))
+            for (ci, t) in enumerate(cells)
+                slot = ring_slot(t, window)
+                off = (slot * nkv + g) * hd
+                sc[ci] = kdot(kc, off, qh) * scale
+            end
+            softmax_sink!(sc, sinks === nothing ? nothing : sinks[i + 1])
+            oh = view(out, (i * hd + 1):((i + 1) * hd))
+            for (ci, t) in enumerate(cells)
+                slot = ring_slot(t, window)
+                off = (slot * nkv + g) * hd
+                kaxpy!(vc, off, sc[ci], oh)
+            end
         end
     end
     if c.q_gate
@@ -1133,15 +1272,19 @@ function step_h(m::Model, st::State, token::Integer)
     return step_embed_h(m, st, x, rope_pos, token)
 end
 
-step!(m::Model, st::State, token::Integer) = step_h(m, st, token)[1]
+function step!(m::Model, st::State, token::Integer)
+    # Callers may retain every logits vector. Never expose a reused buffer here.
+    use_decode_workspace(m) || return step_h(m, st, token)[1]
+    return copy(decode_token!(m, st, token))
+end
 
 function prefill!(m::Model, st::State, tokens::AbstractVector{<:Integer}; on_token=nothing)
     lastlogits = Float32[]
     for t in tokens
-        lastlogits = step!(m, st, t)
+        lastlogits = decode_token!(m, st, t)
         on_token === nothing || on_token(1)
     end
-    return lastlogits
+    return use_decode_workspace(m) ? copy(lastlogits) : lastlogits
 end
 
 # --- MTP draft head ---
